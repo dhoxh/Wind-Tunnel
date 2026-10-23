@@ -4,8 +4,8 @@
 //!     folder (the `.bin` buffers and textures) along,
 //!   * the model is auto-fit to the tunnel, rotated to face into the oncoming
 //!     wind, and seated at a configurable ride height above the ground,
-//!   * every triangle is surface-voxelized into `Grid3D::solid` so the solver
-//!     sees the real silhouette.
+//!   * every triangle is surface-voxelized into `Grid3D::solid` and the
+//!     enclosed interior filled, so the solver sees the real silhouette.
 //!
 //! Ride height and heading can be changed live from the settings menu; the
 //! model is re-seated and re-voxelized automatically.
@@ -19,21 +19,34 @@ use bevy::scene::SceneRoot;
 use bevy::asset::LoadState;
 
 use crate::fluid::FluidSim;
-use crate::grid::{Grid3D, REF_HEIGHT_MM};
+use crate::grid::{Grid3D, REF_HEIGHT_MM, UNDERBODY_ROWS};
 use crate::Config;
 
 /// Longest horizontal extent (world units) the imported model is scaled to, so
 /// every car ends up a consistent, camera-friendly size; the grid then wraps
 /// the placed model.
 const MODEL_TARGET_LEN: f32 = 12.0;
-/// Cells of guaranteed clearance under an imported model so the wind has a
-/// channel to flow through the underbody.
-const UNDERBODY_CLEAR: usize = 1;
 
 /// Marker for anything that counts as "the obstacle" for the show/hide toggle:
 /// the default cube voxels and imported model roots both carry it.
 #[derive(Component)]
 pub struct ObstacleViz;
+
+/// Identity of the current obstacle, so per-geometry consumers (the aero
+/// surrogate) can tell a new shape apart from a re-placement of the same one.
+#[derive(Resource, Default)]
+pub struct ObstacleInfo {
+    pub name: String,
+    /// Bumped every time a different obstacle is built or imported.
+    pub id: u32,
+}
+
+impl ObstacleInfo {
+    pub fn set(&mut self, name: impl Into<String>) {
+        self.name = name.into();
+        self.id += 1;
+    }
+}
 
 /// Set to `true` (from the menu or `O`) to request opening the file dialog.
 #[derive(Resource, Default)]
@@ -71,6 +84,7 @@ pub fn handle_import_request(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
     mut grid: ResMut<Grid3D>,
+    mut info: ResMut<ObstacleInfo>,
     obstacles: Query<Entity, With<ObstacleViz>>,
     pending: Option<Res<PendingLoad>>,
 ) {
@@ -106,6 +120,7 @@ pub fn handle_import_request(
     commands.remove_resource::<ModelPlacement>();
 
     info!("Loading model: {asset_path}");
+    info.set(asset_path.rsplit('/').next().unwrap_or(&asset_path));
     let scene = asset_server.load(GltfAssetLabel::Scene(0).from_asset(asset_path));
     let root = commands
         .spawn((
@@ -235,9 +250,13 @@ pub fn apply_placement(
                 } else {
                     grid.clear_solids();
                 }
-                voxelize(&entries, &mut grid, UNDERBODY_CLEAR);
+                voxelize(&entries, &mut grid);
+                grid.fill_interior();
                 let n: usize = grid.solid.iter().filter(|s| **s).count();
-                info!("Model voxelized into {n} solid cells.");
+                info!(
+                    "Model voxelized into {n} solid cells (grid {}x{}x{}, cell {:.3} x {:.3} tall).",
+                    grid.width, grid.height, grid.depth, grid.cell.x, grid.cell.y
+                );
             }
             placement.voxelize_in = None;
         }
@@ -304,9 +323,9 @@ fn rotated_extents(min: Vec3, max: Vec3, rot: Quat) -> Vec3 {
 }
 
 /// Surface-voxelize triangles into the solid mask, keeping the bottom
-/// `min_clear` cell rows open so the wind has an underbody channel.
-fn voxelize(entries: &[(&Mesh, GlobalTransform)], grid: &mut Grid3D, min_clear: usize) {
-    let cell = grid.cell;
+/// `UNDERBODY_ROWS` fluid rows open so the wind has an underbody channel.
+fn voxelize(entries: &[(&Mesh, GlobalTransform)], grid: &mut Grid3D) {
+    let cell = grid.cell.min_element();
     let mark = |w: Vec3, grid: &mut Grid3D| {
         let g = grid.world_to_grid(w);
         let (x, y, z) = (g.x.round(), g.y.round(), g.z.round());
@@ -314,8 +333,8 @@ fn voxelize(entries: &[(&Mesh, GlobalTransform)], grid: &mut Grid3D, min_clear: 
             return;
         }
         let (x, y, z) = (x as usize, y as usize, z as usize);
-        if y < min_clear {
-            return; // keep an underbody channel
+        if y <= UNDERBODY_ROWS {
+            return; // ground layer + guaranteed underbody channel
         }
         if x < grid.width && y < grid.height && z < grid.depth {
             let i = grid.index(x, y, z);

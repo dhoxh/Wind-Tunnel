@@ -10,11 +10,18 @@ mod fluid;
 mod geometry;
 mod grid;
 mod renderer;
+mod surrogate;
 
 use fluid::FluidSim;
-use geometry::{ImportRequest, ModelPlacement, ObstacleViz, PendingLoad};
-use grid::REF_HEIGHT_MM;
+use geometry::{ImportRequest, ModelPlacement, ObstacleInfo, ObstacleViz, PendingLoad};
+use grid::{REF_HEIGHT_MM, UNDERBODY_ROWS};
 use renderer::VizSettings;
+use surrogate::Surrogate;
+
+/// Solver tick rate. Rendering runs at the FPS cap; the solver advances at
+/// most once per frame at this rate, so high frame rates don't pay for extra
+/// solver steps that add nothing visible.
+const SIM_HZ: f32 = 60.0;
 
 #[derive(Component)]
 struct Voxel;
@@ -97,6 +104,8 @@ fn main() {
         .init_resource::<RestoreCubeRequest>()
         .init_resource::<ObstacleIsCube>()
         .init_resource::<PointerOverUi>()
+        .init_resource::<ObstacleInfo>()
+        .init_resource::<Surrogate>()
         .add_systems(Startup, (setup_3d, spawn_fps_counter))
         .add_systems(
             Update,
@@ -105,15 +114,19 @@ fn main() {
                 camera_move,
                 update_fps,
                 handle_controls,
-                step_fluid,
-                renderer::draw_streamlines,
+                (
+                    step_fluid,
+                    surrogate::collect_samples,
+                    surrogate::train_surrogate,
+                    renderer::draw_streamlines,
+                )
+                    .chain(),
                 renderer::draw_grid_box,
                 geometry::handle_import_request,
                 geometry::process_loading,
                 geometry::apply_placement,
                 manage_cube,
                 toggle_obstacle_visibility,
-                spin_wheels,
             ),
         )
         .add_systems(EguiPrimaryContextPass, settings_ui)
@@ -181,7 +194,8 @@ fn build_cube(
         for y in 0..grid.height {
             for x in 0..grid.width {
                 let c = grid.cell_to_world(x, y, z);
-                if c.cmpge(bmin).all() && c.cmple(bmax).all() {
+                // Keep the underbody channel open, as for imported models.
+                if y > UNDERBODY_ROWS && c.cmpge(bmin).all() && c.cmple(bmax).all() {
                     let i = grid.index(x, y, z);
                     grid.solid[i] = true;
                 }
@@ -214,6 +228,7 @@ fn manage_cube(
     config: Res<Config>,
     mut restore: ResMut<RestoreCubeRequest>,
     mut is_cube: ResMut<ObstacleIsCube>,
+    mut info: ResMut<ObstacleInfo>,
     model: Option<Res<ModelPlacement>>,
     pending: Option<Res<PendingLoad>>,
     obstacles: Query<Entity, With<ObstacleViz>>,
@@ -226,6 +241,7 @@ fn manage_cube(
     if restore_now {
         commands.remove_resource::<ModelPlacement>();
         commands.remove_resource::<PendingLoad>();
+        info.set("cube");
     } else if model_active {
         is_cube.0 = false;
         return;
@@ -252,13 +268,28 @@ fn manage_cube(
     *last_ride = config.ride_height_mm;
 }
 
-/// Advance the Navier–Stokes solver each frame — but only when there's
-/// something in the tunnel, so an empty domain costs nothing.
-fn step_fluid(mut sim: ResMut<FluidSim>, grid: Res<grid::Grid3D>, time: Res<Time>) {
-    if !grid.has_obstacle() {
+/// Advance the Navier–Stokes solver at `SIM_HZ` (at most one step per frame,
+/// so a slow frame can't snowball into several solver steps) — and only when
+/// there's something in the tunnel, so an empty domain costs nothing.
+fn step_fluid(
+    mut sim: ResMut<FluidSim>,
+    grid: Res<grid::Grid3D>,
+    time: Res<Time>,
+    mut pending: Local<f32>,
+) {
+    if !grid.has_obstacle() || !sim.running {
+        *pending = 0.0;
         return;
     }
-    let dt = time.delta_secs();
+    let tick = 1.0 / SIM_HZ;
+    *pending += time.delta_secs();
+    if *pending < tick {
+        return;
+    }
+    // A fixed tick normally; if rendering falls behind, one longer step (the
+    // solver clamps it) instead of several.
+    let dt = if *pending < 2.0 * tick { tick } else { *pending };
+    *pending -= dt;
     sim.step(&grid, dt);
 }
 
@@ -302,6 +333,7 @@ fn settings_ui(
     mut import: ResMut<ImportRequest>,
     mut restore: ResMut<RestoreCubeRequest>,
     mut pointer: ResMut<PointerOverUi>,
+    mut surrogate: ResMut<Surrogate>,
 ) {
     let Ok(ctx) = contexts.ctx_mut() else {
         return;
@@ -317,6 +349,7 @@ fn settings_ui(
             ui.label(format!("≈ {:.0} mph", sim.wind_speed * 2.2369));
             ui.add(egui::Slider::new(&mut sim.viscosity, 0.0..=5.0).text("Viscosity"));
             ui.add(egui::Slider::new(&mut sim.turbulence, 0.0..=5.0).text("Turbulence"));
+            ui.checkbox(&mut sim.rolling_road, "Rolling road (ground moves with the air)");
             ui.horizontal(|ui| {
                 ui.checkbox(&mut sim.running, "Run");
                 if ui.button("Reset flow").clicked() {
@@ -347,9 +380,35 @@ fn settings_ui(
             ui.checkbox(&mut viz.show_streamlines, "Streamlines");
             ui.checkbox(&mut viz.color_by_speed, "Color by speed (red = stagnation)");
             ui.checkbox(&mut viz.show_obstacle, "Show obstacle");
-            ui.checkbox(&mut viz.spin_wheels, "Spin wheels");
             ui.checkbox(&mut viz.show_grid, "Show grid box");
             ui.add(egui::Slider::new(&mut viz.density, 4..=36).text("Streamline density"));
+
+            ui.separator();
+            ui.heading("Aero");
+            let a = sim.aero;
+            ui.label(format!("Cd {:.3}   Cl {:.3}", a.cd, a.cl));
+            ui.label(format!("Underbody flow {:.0}% of freestream", a.underbody * 100.0));
+
+            ui.separator();
+            ui.heading("Surrogate NN");
+            ui.checkbox(&mut surrogate.enabled, "Collect, train & log");
+            ui.checkbox(&mut surrogate.sweep, "Auto-sweep speed / ride height");
+            ui.label(format!(
+                "{} samples, loss {:.4}",
+                surrogate.samples(),
+                surrogate.loss
+            ));
+            if let Some(p) = surrogate.predict_now(&sim, &config) {
+                ui.label(format!(
+                    "Predicts Cd {:.3}  Cl {:.3}  under {:.0}%",
+                    p[0],
+                    p[1],
+                    p[2] * 100.0
+                ));
+            }
+            if let Some(path) = &surrogate.log_path {
+                ui.label(format!("Log: {}", path.display()));
+            }
 
             ui.separator();
             ui.heading("Performance");
@@ -357,40 +416,6 @@ fn settings_ui(
         });
 
     pointer.0 = ctx.wants_pointer_input();
-}
-
-/// Spin imported wheels about the car's lateral axis at a rate proportional to
-/// wind speed. Wheels are found heuristically by node name (glTF `Name`).
-fn spin_wheels(
-    time: Res<Time>,
-    sim: Res<FluidSim>,
-    viz: Res<VizSettings>,
-    model: Option<Res<ModelPlacement>>,
-    mut wheels: Query<(&Name, &mut Transform, &GlobalTransform)>,
-) {
-    if !viz.spin_wheels || model.is_none() || !sim.running {
-        return;
-    }
-
-    // Visual spin rate (rad/s); scales with wind speed.
-    let dtheta = sim.wind_speed * 0.15 * time.delta_secs();
-    if dtheta.abs() < 1e-6 {
-        return;
-    }
-    // Wheels roll about the lateral (Z) axis — the flow runs along +X.
-    let dq_world = Quat::from_axis_angle(Vec3::Z, dtheta);
-
-    for (name, mut transform, global) in &mut wheels {
-        let n = name.as_str().to_ascii_lowercase();
-        if !(n.contains("wheel") || n.contains("tyre") || n.contains("tire") || n.contains("rim")) {
-            continue;
-        }
-        // Convert the world-space spin into this node's local frame so it spins
-        // correctly regardless of where it sits in the model hierarchy.
-        let parent_rot = global.rotation() * transform.rotation.inverse();
-        let delta_local = parent_rot.inverse() * dq_world * parent_rot;
-        transform.rotation = delta_local * transform.rotation;
-    }
 }
 
 /// Apply the obstacle show/hide toggle.

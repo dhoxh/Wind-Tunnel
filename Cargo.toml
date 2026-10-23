@@ -13,3 +13,11 @@ rfd = { version = "0.17", default-features = false, features = ["xdg-portal", "p
 # linking it via pkg-config, so the build needs no system wayland dev packages.
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-sys = { version = "0.31", features = ["dlopen"] }
+
+# Debug builds: optimize dependencies (Bevy) fully and our own code a little,
+# so `cargo run` without --release stays interactive.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

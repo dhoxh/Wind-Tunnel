@@ -15,8 +15,8 @@ cargo run --release
 ```
 
 Use the **Wind Tunnel** settings panel (top-left) to import a `.glb`/`.gltf`
-model (e.g. from Sketchfab), set wind speed, ride height, heading, streamline
-density, and the FPS cap. The full control list is in [WINDFLOW.md](WINDFLOW.md).
+model (e.g. from Sketchfab), set wind speed, rolling road, ride height,
+heading, streamline density, and the FPS cap. The full control list is in [WINDFLOW.md](WINDFLOW.md).
 
 On Linux, building Bevy needs `libasound2-dev`, `libudev-dev`, and
 `libxkbcommon-dev`; macOS and Windows need nothing extra.
@@ -27,6 +27,9 @@ On Linux, building Bevy needs `libasound2-dev`, `libudev-dev`, and
 - Real-time incompressible flow simulation
 - Obstacle-aware airflow wrapping and wake formation
 - Streamline and dye visualization
+- Underbody flow with a rolling-road ground and vertically refined grid
+- Live drag / lift / underbody measurements, learned by a small built-in
+  neural network and logged to `logs/` as plain text
 - Adjustable wind speed, viscosity, and swirl parameters
 - GPU-accelerated simulation via wgpu (Metal on macOS)
 

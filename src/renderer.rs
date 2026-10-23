@@ -22,8 +22,6 @@ pub struct VizSettings {
     pub show_streamlines: bool,
     pub show_obstacle: bool,
     pub color_by_speed: bool,
-    /// Spin imported wheels at a rate proportional to wind speed.
-    pub spin_wheels: bool,
     /// Draw the adaptive simulation grid's bounding box.
     pub show_grid: bool,
     /// Seed lines per axis on the inlet face (density x density lines).
@@ -36,14 +34,24 @@ impl Default for VizSettings {
             show_streamlines: true,
             show_obstacle: true,
             color_by_speed: true,
-            spin_wheels: true,
             show_grid: true,
             density: 20,
         }
     }
 }
 
-/// Trace and draw the streamlines for the current velocity field each frame.
+/// Streamlines traced from the last field, kept until something changes.
+#[derive(Default)]
+pub struct StreamlineCache {
+    /// Inputs the lines were traced from: field revision, density, coloring,
+    /// wind speed (bits).
+    key: Option<(u64, u32, bool, u32)>,
+    lines: Vec<Vec<(Vec3, Color)>>,
+}
+
+/// Draw the streamlines, retracing them only when the field (a solver step),
+/// the obstacle, or the display settings changed — the solver runs at a fixed
+/// rate, so most rendered frames just redraw the cached lines.
 ///
 /// Seeds form a tight, dense rake sized to the obstacle's frontal area (a bit
 /// upstream of it) so the lines hug and detail the whole car rather than
@@ -56,30 +64,51 @@ pub fn draw_streamlines(
     sim: Res<FluidSim>,
     grid: Res<Grid3D>,
     settings: Res<VizSettings>,
+    mut cache: Local<StreamlineCache>,
 ) {
     if !settings.show_streamlines {
         return;
     }
 
+    let key = (
+        sim.revision,
+        settings.density,
+        settings.color_by_speed,
+        sim.wind_speed.to_bits(),
+    );
+    if grid.is_changed() || cache.key != Some(key) {
+        cache.lines = trace_all(&sim, &grid, &settings);
+        cache.key = Some(key);
+    }
+    for line in &cache.lines {
+        gizmos.linestrip_gradient(line.iter().copied());
+    }
+}
+
+/// Trace every streamline of the rake through the current field.
+fn trace_all(sim: &FluidSim, grid: &Grid3D, settings: &VizSettings) -> Vec<Vec<(Vec3, Color)>> {
+    if grid.solid.len() != sim.u.len() {
+        return Vec::new();
+    }
     let max_speed = (sim.wind_speed * INFLOW_GAIN).max(0.001);
     let n = settings.density.max(2);
     let color_by_speed = settings.color_by_speed;
     let origin = grid.world_origin();
+    let ky = grid.ky();
 
     // Seed a tight rake hugging the obstacle's frontal area; nothing to show
     // when the tunnel is empty.
-    let Some((mn, mx)) = solid_bbox(&grid) else {
-        return;
+    let Some((mn, mx)) = solid_bbox(grid) else {
+        return Vec::new();
     };
     let seed_x = (mn.x - 6.0).max(1.0);
-    // Down to the floor (underbody) and up over the wing.
-    let y_lo = 0.4_f32;
-    let y_hi = (mx.y + 3.0).min(sim.h as f32 - 2.0);
+    // From the first fluid row above the ground (underbody) up over the wing;
+    // margins are in horizontal cells, so scale them to rows by `ky`.
+    let y_lo = 1.0_f32;
+    let y_hi = (mx.y + 3.0 * ky).min(sim.h as f32 - 2.0);
     let z_lo = (mn.z - 1.5).max(1.0);
     let z_hi = (mx.z + 1.5).min(sim.d as f32 - 2.0);
 
-    let sim = &*sim;
-    let grid = &*grid;
     let pool = ComputeTaskPool::get();
 
     // Each task traces one row of seeds (across Z) and returns its polylines.
@@ -92,8 +121,9 @@ pub fn draw_streamlines(
                 for iz in 0..n {
                     let fz = (iz as f32 + 0.5) / n as f32;
                     let z = z_lo + fz * (z_hi - z_lo).max(0.0);
-                    let line =
-                        trace_streamline(sim, grid, origin, seed_x, y, z, max_speed, color_by_speed);
+                    let line = trace_streamline(
+                        sim, grid, origin, ky, seed_x, y, z, max_speed, color_by_speed,
+                    );
                     if line.len() >= 2 {
                         lines.push(line);
                     }
@@ -103,11 +133,7 @@ pub fn draw_streamlines(
         }
     });
 
-    for row in rows {
-        for line in row {
-            gizmos.linestrip_gradient(line);
-        }
-    }
+    rows.into_iter().flatten().collect()
 }
 
 /// Bounding box (in continuous cell coordinates) of all solid cells, or `None`
@@ -132,10 +158,12 @@ fn solid_bbox(grid: &Grid3D) -> Option<(Vec3, Vec3)> {
 }
 
 /// Integrate a single streamline from one inlet seed by fixed arc-length steps.
+#[allow(clippy::too_many_arguments)]
 fn trace_streamline(
     sim: &FluidSim,
     grid: &Grid3D,
     origin: Vec3,
+    ky: f32,
     seed_x: f32,
     y: f32,
     z: f32,
@@ -167,10 +195,13 @@ fn trace_streamline(
         };
         pts.push((world, color));
 
-        pos += (vel / speed) * STEP_CELLS;
+        // Velocity is in horizontal cells/s; rows are `ky` times finer.
+        let dir = vel / speed * STEP_CELLS;
+        pos += Vec3::new(dir.x, dir.y * ky, dir.z);
 
+        // `y = 0.5` is the ground surface (row 0 is the ground layer).
         if pos.x >= sim.w as f32 - 1.0
-            || pos.y <= 0.2
+            || pos.y <= 0.5
             || pos.y >= sim.h as f32 - 1.0
             || pos.z <= 0.5
             || pos.z >= sim.d as f32 - 1.0
@@ -189,8 +220,7 @@ pub fn draw_grid_box(mut gizmos: Gizmos, grid: Res<Grid3D>, settings: Res<VizSet
     if !settings.show_grid {
         return;
     }
-    let min = grid.world_origin() - Vec3::splat(0.5 * grid.cell);
-    let max = min + grid.world_size();
+    let (min, max) = grid.world_bounds();
     let color = Color::srgb(0.35, 0.40, 0.45);
 
     let corners = [

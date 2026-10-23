@@ -4,3 +4,6 @@ Cargo.lock
 
 # User-imported models staged at runtime
 /assets/imported
+
+# Aero sample logs and surrogate weights written at runtime
+/logs
