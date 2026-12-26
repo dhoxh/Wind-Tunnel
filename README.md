@@ -8,6 +8,12 @@ This project focuses on interactive simulation and visual intuition rather than 
 > See **[WINDFLOW.md](WINDFLOW.md)** for a full description of the Navier–Stokes
 > wind-flow simulation, how it works, and the keyboard controls.
 
+## Next up: the simulation on the GPU
+
+**The next big step is moving the airflow solver from the CPU to the GPU with wgpu compute shaders, for the highest
+FPS and finer grids.** Today the solver runs on all CPU cores, and the GPU only draws the scene. The CPU solver will
+stay as a fallback and to check the GPU results against.
+
 ## Quick start
 
 ```bash
@@ -31,7 +37,7 @@ On Linux, building Bevy needs `libasound2-dev`, `libudev-dev`, and
 - Live drag / lift / underbody measurements, learned by a small built-in
   neural network and logged to `logs/` as plain text
 - Adjustable wind speed, viscosity, and swirl parameters
-- GPU-accelerated simulation via wgpu (Metal on macOS)
+- Multithreaded CPU solver, with rendering on the GPU via wgpu (Metal on macOS)
 
 ## Simulation Approach
 
@@ -51,7 +57,7 @@ The solver prioritizes numerical stability and responsiveness to enable real-tim
 
 ## Purpose
 
-This project is designed as an interactive airflow exploration tool for educational, experimental, and visualization purposes. It demonstrates how modern Rust and GPU compute pipelines can be used to simulate fluid-like behavior around arbitrary 3D geometry.
+This project is designed as an interactive airflow exploration tool for educational, experimental, and visualization purposes. It demonstrates how modern Rust can be used to simulate fluid-like behavior around arbitrary 3D geometry.
 
 ## Future Improvements
 
